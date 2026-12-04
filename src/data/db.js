@@ -1,17 +1,45 @@
 import { createClient } from '@supabase/supabase-js';
 
 const envUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabaseUrl = (envUrl && !envUrl.includes('fnglpkmehsxrlzubdtcl')) 
-  ? envUrl 
+const DIRECT_SUPABASE_URL = (envUrl && !envUrl.includes('fnglpkmehsxrlzubdtcl'))
+  ? envUrl.replace(/\/+$/, '')
   : 'https://lhvklncwlcjoftgmolol.supabase.co';
+
+// Route Supabase requests through the same-origin /sb proxy (Vercel rewrite / Vite proxy)
+// so ISP DNS blocks or third-party blockers on *.supabase.co never cause "Failed to fetch".
+const supabaseUrl = (typeof window !== 'undefined' && window.location?.origin)
+  ? `${window.location.origin}/sb`
+  : DIRECT_SUPABASE_URL;
+
+const toProxyUrl = (url) => {
+  if (!url || typeof url !== 'string') return url;
+  if (url.startsWith(DIRECT_SUPABASE_URL + '/')) {
+    return '/sb/' + url.slice(DIRECT_SUPABASE_URL.length + 1);
+  }
+  if (typeof window !== 'undefined' && window.location?.origin && url.startsWith(window.location.origin + '/sb/')) {
+    return url.slice(window.location.origin.length);
+  }
+  return url;
+};
+
+const toCanonicalUrl = (url) => {
+  if (!url || typeof url !== 'string') return url;
+  if (url.startsWith('/sb/')) {
+    return `${DIRECT_SUPABASE_URL}/${url.slice(4)}`;
+  }
+  if (typeof window !== 'undefined' && window.location?.origin && url.startsWith(window.location.origin + '/sb/')) {
+    return `${DIRECT_SUPABASE_URL}/${url.slice(window.location.origin.length + 4)}`;
+  }
+  return url;
+};
 
 const envKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const supabaseAnonKey = (envKey && !envKey.includes('jylyuRiPQwpAoeKzNGyWyA'))
   ? envKey
   : 'sb_publishable_cTL5KcawClTbUZeED2LDhg_zOiiEA6n';
 
-export const supabase = (supabaseUrl && supabaseAnonKey) 
-  ? createClient(supabaseUrl, supabaseAnonKey) 
+export const supabase = (supabaseUrl && supabaseAnonKey)
+  ? createClient(supabaseUrl, supabaseAnonKey)
   : null;
 
 /**
@@ -22,10 +50,16 @@ export const checkSupabaseConnection = async () => {
   if (!supabase) return { ok: false, message: 'Supabase client not configured — check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.' };
   try {
     const { error } = await supabase.from('portfolio_settings').select('id').limit(1).maybeSingle();
-    if (error) return { ok: false, message: error.message };
+    if (error) {
+      const msg = error.message || 'Unknown Supabase error';
+      if (msg.toLowerCase().includes('paused') || msg.includes('540') || msg.includes('503')) {
+        return { ok: false, message: 'Supabase project appears to be paused. Open supabase.com and click "Restore project".' };
+      }
+      return { ok: false, message: msg };
+    }
     return { ok: true };
   } catch (err) {
-    return { ok: false, message: err?.message || 'Network error — Supabase project may be paused or the URL is incorrect.' };
+    return { ok: false, message: err?.message || 'Network error — Supabase project may be paused or unreachable.' };
   }
 };
 
@@ -181,6 +215,8 @@ export const getPortfolioData = async () => {
         // Sanitize stale cloud data if needed
         if (dbData.about?.profilePhoto?.includes('unsplash.com')) {
           dbData.about.profilePhoto = '/profile.jpg';
+        } else if (dbData.about?.profilePhoto) {
+          dbData.about.profilePhoto = toProxyUrl(dbData.about.profilePhoto);
         }
         if (dbData.contact?.instagram?.includes('muthu.visuals')) {
           dbData.contact.instagram = 'https://www.instagram.com/surreal7mmlens?stkn=ajA0M3YyYXpnbHRl';
@@ -188,7 +224,9 @@ export const getPortfolioData = async () => {
 
         // Cloud is the ONLY source of truth for gallery — always override local
         const cloudGallery = Array.isArray(dbData.gallery)
-          ? dbData.gallery.filter(item => item && item.url && !item.url.startsWith('data:'))
+          ? dbData.gallery
+              .filter(item => item && item.url && !item.url.startsWith('data:'))
+              .map(item => ({ ...item, url: toProxyUrl(item.url) }))
           : [];
 
         const merged = {
@@ -232,10 +270,21 @@ export const savePortfolioData = async (data) => {
   const sanitizedGallery = (data.gallery || [])
     .filter(item => item && item.url && !item.url.startsWith('data:'));
 
+  const uiGallery = sanitizedGallery.map(item => ({ ...item, url: toProxyUrl(item.url) }));
+  const dbGallery = sanitizedGallery.map(item => ({ ...item, url: toCanonicalUrl(item.url) }));
+
+  const uiAbout = data.about
+    ? { ...data.about, profilePhoto: toProxyUrl(data.about.profilePhoto) }
+    : defaultData.about;
+  const dbAbout = data.about
+    ? { ...data.about, profilePhoto: toCanonicalUrl(data.about.profilePhoto) }
+    : defaultData.about;
+
   const payload = {
     ...defaultData,
     ...data,
-    gallery: sanitizedGallery,
+    about: uiAbout,
+    gallery: uiGallery,
     updated_at: new Date().toISOString()
   };
 
@@ -250,9 +299,9 @@ export const savePortfolioData = async (data) => {
       id: 'main_settings',
       hero: payload.hero,
       stats: payload.stats,
-      about: payload.about,
+      about: dbAbout,
       services: payload.services,
-      gallery: sanitizedGallery,
+      gallery: dbGallery,
       testimonials: payload.testimonials,
       contact: payload.contact,
       adminpassword: payload.adminPassword,
@@ -422,7 +471,7 @@ export const uploadImageToStorageWithDetails = async (fileOrBase64) => {
         .from('gallery')
         .getPublicUrl(filePath);
       if (pubData?.publicUrl) {
-        return { url: pubData.publicUrl, error: null };
+        return { url: toProxyUrl(pubData.publicUrl), error: null };
       }
       return { url: null, error: 'Upload succeeded, but public URL could not be generated.' };
     }

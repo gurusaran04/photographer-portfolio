@@ -1,7 +1,7 @@
 {
   "headers": [
     {
-      "source": "/((?!assets/).*)",
+      "source": "/((?!assets/|sb/).*)",
       "headers": [
         {
           "key": "Cache-Control",
@@ -11,6 +11,10 @@
     }
   ],
   "rewrites": [
+    {
+      "source": "/sb/:path*",
+      "destination": "https://lhvklncwlcjoftgmolol.supabase.co/:path*"
+    },
     {
       "source": "/(.*)",
       "destination": "/index.html"

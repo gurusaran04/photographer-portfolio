@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { getPortfolioData, addLead, supabase } from '../data/db';
+import { getPortfolioData, addLead } from '../data/db';
 
 export default function Portfolio() {
   // Start with null — Supabase is the single source of truth.
@@ -83,28 +83,16 @@ export default function Portfolio() {
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('keydown', handleKeyDown);
 
-    // Subscribe to live Supabase database updates across devices
-    let channel = null;
-    if (supabase) {
-      channel = supabase
-        .channel('portfolio_live_sync')
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'portfolio_settings',
-            filter: 'id=eq.main_settings'
-          },
-          () => {
-            loadData();
-          }
-        )
-        .subscribe();
-    }
+    // Gently poll Supabase every 15s while tab is visible so uploads from another device appear automatically
+    const syncInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadData();
+      }
+    }, 15000);
 
     return () => {
       isMounted = false;
+      clearInterval(syncInterval);
       window.removeEventListener('portfolio_data_updated', handleDataUpdate);
       window.removeEventListener('storage', handleStorageUpdate);
       window.removeEventListener('focus', loadData);
@@ -112,9 +100,6 @@ export default function Portfolio() {
       window.removeEventListener('scroll', handleScroll);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('keydown', handleKeyDown);
-      if (channel && supabase) {
-        supabase.removeChannel(channel);
-      }
     };
   }, []);
 
