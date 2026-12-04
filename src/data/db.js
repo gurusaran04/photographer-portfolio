@@ -14,6 +14,21 @@ export const supabase = (supabaseUrl && supabaseAnonKey)
   ? createClient(supabaseUrl, supabaseAnonKey) 
   : null;
 
+/**
+ * Tests live connectivity to the Supabase project.
+ * Returns { ok: true } if reachable, or { ok: false, message } on failure.
+ */
+export const checkSupabaseConnection = async () => {
+  if (!supabase) return { ok: false, message: 'Supabase client not configured — check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.' };
+  try {
+    const { error } = await supabase.from('portfolio_settings').select('id').limit(1).maybeSingle();
+    if (error) return { ok: false, message: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err?.message || 'Network error — Supabase project may be paused or the URL is incorrect.' };
+  }
+};
+
 export const defaultData = {
   version: 2,
   adminPassword: import.meta.env.VITE_ADMIN_PASSWORD || 'Kumar@10',
@@ -114,10 +129,9 @@ export const defaultData = {
 };
 
 /**
- * Reads portfolio data with resilient multi-tier fallback:
- * 1. Checks Supabase cloud database (single source of truth)
- * 2. Fallbacks to localStorage cache
- * 3. Fallbacks to defaultData if initial run
+ * Reads portfolio data from Supabase cloud database (single source of truth).
+ * Gallery items are NEVER loaded from localStorage so stale/old images never appear
+ * and every device sees the exact same live gallery.
  */
 export const getPortfolioData = async () => {
   let localData = null;
@@ -131,6 +145,11 @@ export const getPortfolioData = async () => {
           localData.version = 2;
           changed = true;
         }
+        // Scrub any legacy cached gallery images from localStorage
+        if (Array.isArray(localData.gallery) && localData.gallery.length > 0) {
+          localData.gallery = [];
+          changed = true;
+        }
         if (!localData.about?.profilePhoto || localData.about.profilePhoto.includes('unsplash.com')) {
           localData.about = { ...(localData.about || {}), profilePhoto: '/profile.jpg' };
           changed = true;
@@ -142,7 +161,7 @@ export const getPortfolioData = async () => {
         if (changed) {
           try {
             localStorage.setItem('muthu_portfolio_db', JSON.stringify(localData));
-          } catch (e) {}
+          } catch (_e) {}
         }
       }
     }
@@ -168,19 +187,21 @@ export const getPortfolioData = async () => {
         }
 
         // Cloud is the ONLY source of truth for gallery — always override local
-        const cloudGallery = Array.isArray(dbData.gallery) ? dbData.gallery : [];
+        const cloudGallery = Array.isArray(dbData.gallery)
+          ? dbData.gallery.filter(item => item && item.url && !item.url.startsWith('data:'))
+          : [];
 
         const merged = {
           ...defaultData,
           ...dbData,
-          gallery: cloudGallery,  // Supabase gallery ALWAYS wins — no local override
+          gallery: cloudGallery,
           adminPassword: dbData.adminPassword || dbData.adminpassword || localData?.adminPassword || defaultData.adminPassword
         };
 
-        // Update localStorage with fresh cloud data (also wipes stale AI images)
+        // Keep only non-gallery metadata in localStorage (never cache gallery images locally)
         try {
-          localStorage.setItem('muthu_portfolio_db', JSON.stringify(merged));
-        } catch (e) {}
+          localStorage.setItem('muthu_portfolio_db', JSON.stringify({ ...merged, gallery: [] }));
+        } catch (_e) {}
         return merged;
       }
     } catch (err) {
@@ -194,7 +215,7 @@ export const getPortfolioData = async () => {
     return {
       ...defaultData,
       ...localData,
-      gallery: [], // Never show stale local gallery — wait for Supabase
+      gallery: [],
       adminPassword: localData.adminPassword || defaultData.adminPassword
     };
   }
@@ -203,67 +224,56 @@ export const getPortfolioData = async () => {
 };
 
 /**
- * Saves portfolio data to localStorage and Supabase simultaneously,
- * and notifies any active listeners via window event.
- * Throws on cloud error so caller knows if sync failed.
+ * Saves portfolio data to Supabase FIRST (cloud-authoritative),
+ * then updates localStorage (without raw gallery base64) and notifies active listeners.
+ * Throws on cloud error so caller knows sync failed and does NOT diverge across devices.
  */
 export const savePortfolioData = async (data) => {
+  const sanitizedGallery = (data.gallery || [])
+    .filter(item => item && item.url && !item.url.startsWith('data:'));
+
   const payload = {
     ...defaultData,
     ...data,
+    gallery: sanitizedGallery,
     updated_at: new Date().toISOString()
   };
 
-  // 1. Immediately persist to localStorage for instant local responsiveness
-  try {
-    localStorage.setItem('muthu_portfolio_db', JSON.stringify(payload));
-  } catch (err) {
-    console.warn('localStorage write warning (could be quota exceeded):', err);
+  if (!supabase) {
+    throw new Error('Supabase client is not configured. Changes cannot sync across devices.');
   }
 
-  // 2. Broadcast local update event so open tabs/components re-render immediately
+  // 1. Persist to Supabase cloud FIRST — must succeed before updating local state/cache
+  const { error } = await supabase
+    .from('portfolio_settings')
+    .upsert({
+      id: 'main_settings',
+      hero: payload.hero,
+      stats: payload.stats,
+      about: payload.about,
+      services: payload.services,
+      gallery: sanitizedGallery,
+      testimonials: payload.testimonials,
+      contact: payload.contact,
+      adminpassword: payload.adminPassword,
+      updated_at: payload.updated_at
+    });
+
+  if (error) {
+    console.error('Supabase portfolio_settings sync error:', error.message);
+    throw new Error(error.message || 'Failed to save to cloud database.');
+  }
+
+  // 2. Only after cloud succeeds, store metadata in localStorage (never cache gallery locally)
+  try {
+    localStorage.setItem('muthu_portfolio_db', JSON.stringify({ ...payload, gallery: [] }));
+  } catch (err) {
+    console.warn('localStorage write warning:', err);
+  }
+
+  // 3. Broadcast update event so open tabs/components re-render immediately
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('portfolio_data_updated', { detail: payload }));
-  }
-
-  // 3. Persist to Supabase cloud if configured
-  if (supabase) {
-    try {
-      // Sanitize gallery: strip raw base64 data URLs before sending to Supabase row.
-      // Large base64 strings cause 'TypeError: Failed to fetch' because the payload is too big.
-      // Images MUST be stored in Supabase Storage as public URLs, not as base64 in the row.
-      const sanitizedGallery = (payload.gallery || []).map(item => {
-        if (item.url && item.url.startsWith('data:')) {
-          // Mark base64-only images as pending — they won't appear in cloud gallery
-          // until properly re-uploaded via the admin panel using a supported file.
-          return { ...item, url: '', _pendingUpload: true };
-        }
-        return item;
-      }).filter(item => item.url); // Remove any items with empty URL
-
-      const { error } = await supabase
-        .from('portfolio_settings')
-        .upsert({
-          id: 'main_settings',
-          hero: payload.hero,
-          stats: payload.stats,
-          about: payload.about,
-          services: payload.services,
-          gallery: sanitizedGallery,
-          testimonials: payload.testimonials,
-          contact: payload.contact,
-          adminpassword: payload.adminPassword,
-          updated_at: payload.updated_at
-        });
-
-      if (error) {
-        console.error('Supabase portfolio_settings sync notice:', error.message);
-        throw new Error(error.message || 'Failed to save to cloud database.');
-      }
-    } catch (err) {
-      console.error('Supabase cloud write failed:', err);
-      throw err;
-    }
   }
 
   return payload;
@@ -284,10 +294,10 @@ export const getLeads = async () => {
         // Sync to local
         try {
           localStorage.setItem('muthu_portfolio_leads', JSON.stringify(leads));
-        } catch (e) {}
+        } catch (_e) {}
         return leads;
       }
-    } catch (err) {
+    } catch (_err) {
       console.warn('Supabase leads read failed, falling back to local storage');
     }
   }
@@ -297,7 +307,7 @@ export const getLeads = async () => {
     if (local) {
       return JSON.parse(local);
     }
-  } catch (e) {}
+  } catch (_e) {}
 
   return [];
 };
@@ -350,7 +360,7 @@ export const deleteLead = async (id) => {
         window.dispatchEvent(new CustomEvent('portfolio_leads_updated', { detail: filtered }));
       }
     }
-  } catch (err) {}
+  } catch (_err) {}
 
   if (supabase) {
     try {
@@ -367,10 +377,12 @@ export const deleteLead = async (id) => {
 
 /**
  * Uploads an image file OR base64 data URL to Supabase Storage ('gallery' bucket).
- * Returns the public URL if successful, or null if storage bucket is not configured / fails.
+ * Returns { url, error } so callers can surface exact bucket/network errors.
  */
-export const uploadImageToStorage = async (fileOrBase64) => {
-  if (!supabase) return null;
+export const uploadImageToStorageWithDetails = async (fileOrBase64) => {
+  if (!supabase) {
+    return { url: null, error: 'Supabase client is not configured.' };
+  }
   try {
     let file = fileOrBase64;
     let cleanExt = 'jpg';
@@ -410,15 +422,28 @@ export const uploadImageToStorage = async (fileOrBase64) => {
         .from('gallery')
         .getPublicUrl(filePath);
       if (pubData?.publicUrl) {
-        return pubData.publicUrl;
+        return { url: pubData.publicUrl, error: null };
       }
-    } else if (error) {
-      console.warn('Supabase storage upload notice:', error.message);
+      return { url: null, error: 'Upload succeeded, but public URL could not be generated.' };
     }
+
+    const errMsg = error?.message || 'Storage upload failed.';
+    console.warn('Supabase storage upload notice:', errMsg);
+    return { url: null, error: errMsg };
   } catch (err) {
-    console.warn('Storage upload exception:', err);
+    const errMsg = err?.message || 'Network error while uploading image.';
+    console.warn('Storage upload exception:', errMsg);
+    return { url: null, error: errMsg };
   }
-  return null;
+};
+
+/**
+ * Uploads an image file OR base64 data URL to Supabase Storage ('gallery' bucket).
+ * Returns the public URL if successful, or null if storage bucket is not configured / fails.
+ */
+export const uploadImageToStorage = async (fileOrBase64) => {
+  const { url } = await uploadImageToStorageWithDetails(fileOrBase64);
+  return url;
 };
 
 /**

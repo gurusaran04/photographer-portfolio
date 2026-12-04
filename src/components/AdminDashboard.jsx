@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { getPortfolioData, savePortfolioData, getLeads, deleteLead, compressImage, uploadImageToStorage } from '../data/db';
+import { getPortfolioData, savePortfolioData, getLeads, deleteLead, compressImage, uploadImageToStorageWithDetails, checkSupabaseConnection } from '../data/db';
 
 export default function AdminDashboard() {
   const galleryFileInputRef = useRef(null);
@@ -18,8 +18,10 @@ export default function AdminDashboard() {
   // Form draft states
   const [newPhoto, setNewPhoto] = useState({ url: '', title: '', category: 'Portrait' });
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
+  const [isSavingPhoto, setIsSavingPhoto] = useState(false);
   const [newService, setNewService] = useState({ icon: 'bi-camera', num: '', title: '', desc: '', price: '' });
-  const [newTestimonial, setNewTestimonial] = useState({ rating: 5, text: '', author: '', role: '', img: '' });
+  const [newTestimonial, setNewTestimonial] = useState({ rating: 5, text: '', author: '', role: '', img: '', date: '' });
+  const [supabaseStatus, setSupabaseStatus] = useState(null); // null=checking, true=ok, {msg}=error
   const [newSkillInput, setNewSkillInput] = useState('');
 
   // Draft states for committed tabs
@@ -47,7 +49,11 @@ export default function AdminDashboard() {
     setStatsDraft(freshData.stats || []);
 
     const leadsList = await getLeads();
-    setData(prev => ({ ...freshData, leads: leadsList }));
+    setData(() => ({ ...freshData, leads: leadsList }));
+
+    // Run Supabase connectivity check
+    const status = await checkSupabaseConnection();
+    setSupabaseStatus(status);
   };
 
   useEffect(() => {
@@ -84,11 +90,12 @@ export default function AdminDashboard() {
       setLoginError('');
       setPasswordInput('');
 
-      // Auto-save active passcode
+      // Auto-save active passcode (non-blocking)
       if (entered === 'Kumar@10' && data) {
         const updated = { ...data, adminPassword: 'Kumar@10' };
-        setData(updated);
-        savePortfolioData(updated);
+        savePortfolioData(updated)
+          .then((saved) => setData(saved))
+          .catch(() => {});
       }
     } else {
       setLoginError('Invalid access password. Please try again.');
@@ -138,25 +145,34 @@ export default function AdminDashboard() {
       patch = sectionKeyOrObj;
     }
     const updated = { ...data, ...patch };
-    setData(updated);
     showNotice('Syncing changes to cloud database...', 'info');
     try {
-      await savePortfolioData(updated);
+      const saved = await savePortfolioData(updated);
+      setData(saved);
       showNotice('Settings saved and synchronized live to all devices!');
     } catch (err) {
-      showNotice('Sync notice: ' + (err.message || 'Saved locally'), 'danger');
+      showNotice('Cloud sync failed: ' + (err.message || 'Please check connection and try again.'), 'danger');
     }
   };
 
-  // Photo updates (instant save and cloud broadcast)
+  // Photo updates (cloud-authoritative: never update local UI until cloud succeeds)
   const handleAddPhoto = async (e) => {
     e.preventDefault();
-    if (!newPhoto.url) {
-      showNotice('Please select or enter an image URL.', 'danger');
+    if (isUploadingPhoto || isSavingPhoto) return;
+
+    const trimmedUrl = (newPhoto.url || '').trim();
+    if (!trimmedUrl) {
+      showNotice('Please upload an image or enter an image URL.', 'danger');
       return;
     }
+    if (trimmedUrl.startsWith('data:')) {
+      showNotice('❌ Local base64 images cannot sync across devices. Please re-upload the image or paste a valid URL.', 'danger');
+      return;
+    }
+
     const newItem = {
       ...newPhoto,
+      url: trimmedUrl,
       id: 'g_' + Date.now(),
       title: newPhoto.title.trim() || 'Untitled Shot',
       category: newPhoto.category.trim() || 'General'
@@ -164,27 +180,34 @@ export default function AdminDashboard() {
 
     const galleryCopy = [newItem, ...(data.gallery || [])];
     const updated = { ...data, gallery: galleryCopy };
-    setData(updated);
+    setIsSavingPhoto(true);
     showNotice('Publishing photo to cloud gallery...', 'info');
     try {
-      await savePortfolioData(updated);
+      const saved = await savePortfolioData(updated);
+      setData(saved);
       setNewPhoto({ url: '', title: '', category: 'Portrait' });
       showNotice('Photo added! Published live and immediately visible to all visitors.');
     } catch (err) {
-      showNotice('Saved locally. Cloud sync: ' + err.message, 'danger');
+      showNotice('❌ Cloud sync failed: ' + (err.message || 'Could not save to cloud. Please try again.'), 'danger');
+    } finally {
+      setIsSavingPhoto(false);
     }
   };
 
   const handleDeletePhoto = async (id) => {
+    if (isSavingPhoto) return;
     const galleryCopy = (data.gallery || []).filter(item => item.id !== id);
     const updated = { ...data, gallery: galleryCopy };
-    setData(updated);
+    setIsSavingPhoto(true);
     showNotice('Deleting photo from cloud...', 'info');
     try {
-      await savePortfolioData(updated);
+      const saved = await savePortfolioData(updated);
+      setData(saved);
       showNotice('Photo deleted successfully and removed across all devices.');
     } catch (err) {
-      showNotice('Notice: ' + err.message, 'danger');
+      showNotice('❌ Cloud delete failed: ' + (err.message || 'Please try again.'), 'danger');
+    } finally {
+      setIsSavingPhoto(false);
     }
   };
 
@@ -192,45 +215,75 @@ export default function AdminDashboard() {
     if (!file || !file.type.startsWith('image/')) return;
     setIsUploadingPhoto(true);
     try {
-      // First attempt: direct Supabase Storage bucket upload (fastest, most reliable)
-      showNotice('Uploading to cloud storage...', 'info');
-      const storageUrl = await uploadImageToStorage(file);
-      if (storageUrl) {
+      // Attempt 1: direct Supabase Storage upload
+      showNotice('Uploading image to cloud storage...', 'info');
+      const firstAttempt = await uploadImageToStorageWithDetails(file);
+      if (firstAttempt.url) {
         setNewPhoto(prev => ({
           ...prev,
-          url: storageUrl,
+          url: firstAttempt.url,
           title: prev.title || file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ')
         }));
-        showNotice('Image uploaded to cloud storage successfully!');
+        showNotice('✅ Image uploaded to cloud storage. Click "Add Photo to Gallery" to publish!');
         return;
       }
 
-      // Second attempt: compress first, then re-upload the compressed blob to Storage
-      showNotice('Compressing and re-uploading...', 'info');
+      // Attempt 2: compress, then re-upload compressed blob
+      showNotice('Compressing and retrying upload...', 'info');
       const compressedBase64 = await compressImage(file, 1100, 1100, 0.72);
-      const storageUrlFromBase64 = await uploadImageToStorage(compressedBase64);
-      if (storageUrlFromBase64) {
+      const secondAttempt = await uploadImageToStorageWithDetails(compressedBase64);
+      if (secondAttempt.url) {
         setNewPhoto(prev => ({
           ...prev,
-          url: storageUrlFromBase64,
+          url: secondAttempt.url,
           title: prev.title || file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ')
         }));
-        showNotice('Image compressed and uploaded to cloud storage!');
+        showNotice('✅ Image compressed and uploaded to cloud storage. Click "Add Photo to Gallery" to publish!');
         return;
       }
 
-      // Last resort fallback: store as base64 (will only work locally, NOT in cloud gallery)
-      setNewPhoto(prev => ({
-        ...prev,
-        url: compressedBase64,
-        title: prev.title || file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ')
-      }));
-      showNotice('⚠️ Cloud storage unavailable. Image ready locally only \u2014 it will NOT sync to other devices. Please check Supabase Storage bucket settings.', 'danger');
+      // HARD BLOCK: both upload attempts failed — do NOT silently save as base64.
+      const reason = secondAttempt.error || firstAttempt.error || 'Storage bucket unavailable';
+      showNotice(
+        `❌ Cloud storage upload failed (${reason}). Check that the Supabase "gallery" bucket exists, is Public, and allows anon uploads.`,
+        'danger'
+      );
     } catch (err) {
       console.error('Failed to process image:', err);
-      showNotice('Could not process image file. Try linking an image URL instead.', 'danger');
+      showNotice('❌ Could not process image: ' + (err.message || 'Try pasting an image URL directly.'), 'danger');
     } finally {
       setIsUploadingPhoto(false);
+      if (galleryFileInputRef.current) {
+        galleryFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleProfileFileProcess = async (file) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    showNotice('Uploading profile photo to cloud storage...', 'info');
+    try {
+      const firstAttempt = await uploadImageToStorageWithDetails(file);
+      if (firstAttempt.url) {
+        setAboutDraft(prev => ({ ...prev, profilePhoto: firstAttempt.url }));
+        showNotice('✅ Profile photo uploaded! Click "Save Changes" to publish.');
+        return;
+      }
+      const compressedBase64 = await compressImage(file, 800, 800, 0.75);
+      const secondAttempt = await uploadImageToStorageWithDetails(compressedBase64);
+      if (secondAttempt.url) {
+        setAboutDraft(prev => ({ ...prev, profilePhoto: secondAttempt.url }));
+        showNotice('✅ Profile photo uploaded! Click "Save Changes" to publish.');
+        return;
+      }
+      const reason = secondAttempt.error || firstAttempt.error || 'Storage bucket unavailable';
+      showNotice(`❌ Profile photo upload failed (${reason}). Check Supabase "gallery" bucket settings.`, 'danger');
+    } catch (err) {
+      showNotice('❌ Could not upload profile photo: ' + (err.message || 'Try again.'), 'danger');
+    } finally {
+      if (profileFileInputRef.current) {
+        profileFileInputRef.current.value = '';
+      }
     }
   };
 
@@ -275,10 +328,14 @@ export default function AdminDashboard() {
     };
     const servicesCopy = [...servicesList, newItem];
     const updated = { ...data, services: servicesCopy };
-    setData(updated);
-    await savePortfolioData(updated);
-    setNewService({ icon: 'bi-camera', num: '', title: '', desc: '', price: '' });
-    showNotice('New photography package added!');
+    try {
+      const saved = await savePortfolioData(updated);
+      setData(saved);
+      setNewService({ icon: 'bi-camera', num: '', title: '', desc: '', price: '' });
+      showNotice('New photography package added!');
+    } catch (err) {
+      showNotice('❌ Cloud sync failed: ' + (err.message || 'Could not add package.'), 'danger');
+    }
   };
 
   const handleDeleteService = async (idx) => {
@@ -289,9 +346,13 @@ export default function AdminDashboard() {
         num: String(index + 1).padStart(2, '0')
       }));
     const updated = { ...data, services: servicesCopy };
-    setData(updated);
-    await savePortfolioData(updated);
-    showNotice('Service package removed.');
+    try {
+      const saved = await savePortfolioData(updated);
+      setData(saved);
+      showNotice('Service package removed.');
+    } catch (err) {
+      showNotice('❌ Cloud sync failed: ' + (err.message || 'Could not remove package.'), 'danger');
+    }
   };
 
   // Testimonials Management
@@ -300,22 +361,31 @@ export default function AdminDashboard() {
     const newItem = {
       ...newTestimonial,
       id: 't_' + Date.now(),
+      date: newTestimonial.date || new Date().toISOString(),
       img: newTestimonial.img.trim() || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=150'
     };
     const updatedList = [...(data.testimonials || []), newItem];
     const updated = { ...data, testimonials: updatedList };
-    setData(updated);
-    await savePortfolioData(updated);
-    setNewTestimonial({ rating: 5, text: '', author: '', role: '', img: '' });
-    showNotice('Client review added!');
+    try {
+      const saved = await savePortfolioData(updated);
+      setData(saved);
+      setNewTestimonial({ rating: 5, text: '', author: '', role: '', img: '', date: '' });
+      showNotice('Client review added and published!');
+    } catch (err) {
+      showNotice('❌ Cloud sync failed: ' + (err.message || 'Could not add review.'), 'danger');
+    }
   };
 
   const handleDeleteTestimonial = async (id) => {
     const updatedList = (data.testimonials || []).filter(t => t.id !== id);
     const updated = { ...data, testimonials: updatedList };
-    setData(updated);
-    await savePortfolioData(updated);
-    showNotice('Testimonial removed.');
+    try {
+      const saved = await savePortfolioData(updated);
+      setData(saved);
+      showNotice('Testimonial removed.');
+    } catch (err) {
+      showNotice('❌ Cloud sync failed: ' + (err.message || 'Could not remove review.'), 'danger');
+    }
   };
 
   // Leads Management
@@ -425,9 +495,21 @@ export default function AdminDashboard() {
               <h1 className="h4 text-warning font-serif mb-0" style={{ fontFamily: "'Cormorant Garamond', serif" }}>
                 Photographer Studio Dashboard
               </h1>
-              <span className="badge bg-success bg-opacity-25 text-success border border-success border-opacity-50 small px-2 py-1">
-                <i className="bi bi-cloud-check-fill me-1"></i>Cloud Sync: Active
-              </span>
+              {supabaseStatus === null && (
+                <span className="badge bg-secondary text-white border border-secondary small px-2 py-1">
+                  <span className="spinner-border spinner-border-sm me-1" style={{ width: '10px', height: '10px' }} />Checking cloud...
+                </span>
+              )}
+              {supabaseStatus?.ok === true && (
+                <span className="badge bg-success bg-opacity-25 text-success border border-success border-opacity-50 small px-2 py-1">
+                  <i className="bi bi-cloud-check-fill me-1" />Cloud: Connected
+                </span>
+              )}
+              {supabaseStatus?.ok === false && (
+                <span className="badge bg-danger bg-opacity-25 text-danger border border-danger border-opacity-50 small px-2 py-1">
+                  <i className="bi bi-cloud-slash-fill me-1" />Cloud: Disconnected
+                </span>
+              )}
             </div>
             <p className="text-white-50 mb-0 small">
               Live updates directly synchronize with <a href="/" target="_blank" rel="noreferrer" className="text-warning text-decoration-underline">muthukumaran.visuals</a> across all public devices.
@@ -445,9 +527,34 @@ export default function AdminDashboard() {
 
         {/* Global Notification Banner */}
         {notificationMsg.text && (
-          <div className={`alert alert-${notificationMsg.type === 'danger' ? 'danger' : 'success'} bg-transparent border-${notificationMsg.type === 'danger' ? 'danger' : 'warning'} text-${notificationMsg.type === 'danger' ? 'danger' : 'warning'} rounded-0 small py-2 mb-4`}>
-            <i className={`bi ${notificationMsg.type === 'danger' ? 'bi-exclamation-triangle' : 'bi-check-circle'} me-2`}></i>
+          <div className={`alert alert-${notificationMsg.type === 'danger' ? 'danger' : 'success'} bg-transparent border-${notificationMsg.type === 'danger' ? 'danger' : 'warning'} text-${notificationMsg.type === 'danger' ? 'danger' : 'warning'} rounded-0 small py-2 mb-3`}>
+            <i className={`bi ${notificationMsg.type === 'danger' ? 'bi-exclamation-triangle' : 'bi-check-circle'} me-2`} />
             {notificationMsg.text}
+          </div>
+        )}
+
+        {/* Supabase Connectivity Warning Banner */}
+        {supabaseStatus?.ok === false && (
+          <div className="supabase-warning-banner mb-4">
+            <div className="d-flex align-items-start gap-3">
+              <i className="bi bi-cloud-slash-fill text-danger fs-4 mt-1" />
+              <div>
+                <strong className="text-danger d-block mb-1">⚠️ Supabase Cloud Database is Unreachable</strong>
+                <p className="text-white-50 small mb-2">
+                  Error: <code className="text-danger">{supabaseStatus.message}</code>
+                </p>
+                <p className="text-white-50 small mb-1">
+                  <strong className="text-warning">Why this matters:</strong> Photos uploaded as files will NOT be saved to the cloud and will be invisible to visitors on other devices.
+                </p>
+                <p className="text-white-50 small mb-0">
+                  <strong className="text-warning">Fix:</strong> Log into{' '}
+                  <a href="https://supabase.com" target="_blank" rel="noreferrer" className="text-warning">supabase.com</a>,
+                  verify the project is <strong>active (not paused)</strong>, create a <code>gallery</code> storage bucket set to <strong>Public</strong>,
+                  and confirm that <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code> are correct in Vercel → Settings → Environment Variables.
+                  Until then, use <strong>image URLs</strong> (Unsplash, Cloudinary, etc.) for gallery photos.
+                </p>
+              </div>
+            </div>
           </div>
         )}
 
@@ -614,8 +721,21 @@ export default function AdminDashboard() {
                       />
                     </div>
 
-                    <button type="submit" className="btn btn-warning rounded-0 px-4 py-2 text-dark font-weight-bold">
-                      <i className="bi bi-plus-lg me-1"></i>Add Photo to Gallery
+                    <button
+                      type="submit"
+                      className="btn btn-warning rounded-0 px-4 py-2 text-dark font-weight-bold"
+                      disabled={isUploadingPhoto || isSavingPhoto}
+                    >
+                      {isSavingPhoto ? (
+                        <>
+                          <span className="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true" />
+                          Publishing...
+                        </>
+                      ) : (
+                        <>
+                          <i className="bi bi-plus-lg me-1"></i>Add Photo to Gallery
+                        </>
+                      )}
                     </button>
                   </form>
 
@@ -637,6 +757,7 @@ export default function AdminDashboard() {
                               <button
                                 onClick={() => handleDeletePhoto(photo.id)}
                                 className="btn btn-outline-danger btn-sm rounded-0 w-100 mt-2"
+                                disabled={isSavingPhoto}
                               >
                                 <i className="bi bi-trash me-1"></i>Delete Photo
                               </button>
@@ -775,19 +896,9 @@ export default function AdminDashboard() {
                       type="file"
                       accept="image/*"
                       style={{ display: 'none' }}
-                      onChange={async (e) => {
+                      onChange={(e) => {
                         const file = e.target.files?.[0];
-                        if (file) {
-                          const storageUrl = await uploadImageToStorage(file);
-                          if (storageUrl) {
-                            setAboutDraft({ ...aboutDraft, profilePhoto: storageUrl });
-                            showNotice('Profile photo uploaded to cloud storage!');
-                          } else {
-                            const res = await compressImage(file, 800, 800, 0.75);
-                            setAboutDraft({ ...aboutDraft, profilePhoto: res });
-                            showNotice('Profile photo optimized.');
-                          }
-                        }
+                        if (file) handleProfileFileProcess(file);
                       }}
                     />
                     <div className="d-flex align-items-center gap-4 flex-wrap">
@@ -801,20 +912,10 @@ export default function AdminDashboard() {
                         className="flex-grow-1 border border-dashed border-secondary p-4 text-center bg-dark"
                         style={{ borderStyle: 'dashed', cursor: 'pointer' }}
                         onDragOver={(e) => e.preventDefault()}
-                        onDrop={async (e) => {
+                        onDrop={(e) => {
                           e.preventDefault();
                           const file = e.dataTransfer.files?.[0];
-                          if (file) {
-                            const storageUrl = await uploadImageToStorage(file);
-                            if (storageUrl) {
-                              setAboutDraft({ ...aboutDraft, profilePhoto: storageUrl });
-                              showNotice('Profile photo uploaded to cloud storage!');
-                            } else {
-                              const res = await compressImage(file, 800, 800, 0.75);
-                              setAboutDraft({ ...aboutDraft, profilePhoto: res });
-                              showNotice('Profile photo optimized.');
-                            }
-                          }
+                          if (file) handleProfileFileProcess(file);
                         }}
                         onClick={() => profileFileInputRef.current?.click()}
                       >
@@ -1045,6 +1146,16 @@ export default function AdminDashboard() {
                           required
                         />
                       </div>
+                    </div>
+                    <div className="mb-3">
+                      <label className="form-label text-muted small text-uppercase">Date (Optional)</label>
+                      <input
+                        type="date"
+                        className="form-control bg-secondary border-0 text-white rounded-0 p-3"
+                        value={newTestimonial.date ? newTestimonial.date.slice(0, 10) : ''}
+                        onChange={(e) => setNewTestimonial({ ...newTestimonial, date: e.target.value })}
+                        style={{ colorScheme: 'dark' }}
+                      />
                     </div>
                     <div className="mb-3">
                       <label className="form-label text-muted small text-uppercase">Review Quote</label>
